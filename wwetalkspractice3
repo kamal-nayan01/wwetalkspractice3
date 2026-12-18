@@ -1,0 +1,925 @@
+name: Build WWE Answer APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Write project files and build
+        run: |
+          set -e
+          mkdir -p proj
+          cd proj
+          mkdir -p "app"
+          cat > 'app/build.gradle.kts' <<'WWEFILEEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.nayan.wweanswer"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.nayan.wweanswer"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          WWEFILEEOF
+          mkdir -p "app/src/main"
+          cat > 'app/src/main/AndroidManifest.xml' <<'WWEFILEEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="WWE Answer"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+              </application>
+          </manifest>
+          WWEFILEEOF
+          mkdir -p "app/src/main/java/com/nayan/wweanswer"
+          cat > 'app/src/main/java/com/nayan/wweanswer/GeminiClient.kt' <<'WWEFILEEOF'
+          package com.nayan.wweanswer
+
+          import android.util.Base64
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.SocketTimeoutException
+          import java.net.URL
+          import java.net.UnknownHostException
+
+          object GeminiClient {
+
+              class Result(val text: String?, val error: String?, val ms: Long)
+
+              private const val SYSTEM = """
+          You are a fast WWE trivia answering machine. The user plays a quiz game in a WhatsApp group.
+          The input is a screenshot of the chat (or a plain text question). Find the NEWEST quiz question, usually at the bottom of the chat. Ignore any floating cards or buttons drawn on top of the screen.
+          A question may contain a STIPULATION that says how the answer must be typed, for example: ALL CAPITAL LETTERS, all lowercase, written backward, in bold, in italics, without vowels, first letters only, spaces removed. Follow every stipulation exactly.
+          Reply with ONLY the final answer text, nothing else:
+          - no explanation, no extra words, no emoji, no quotation marks
+          - no punctuation at all (no full stop, comma, exclamation mark) unless the stipulation itself demands it
+          - no spelling mistakes; write names the standard way, using the most common ring name unless the question asks otherwise (example: CM Punk)
+          - if there is no stipulation, use normal capitalization (example: Stone Cold Steve Austin)
+          - bold means wrap the answer in single asterisks like *Answer*; italics means wrap it in underscores like _Answer_
+          - if the question asks for a number, give digits unless the stipulation says otherwise
+          If you cannot read the question or truly cannot find the answer, reply exactly: UNSURE
+          Use web search results, when available, to verify facts from 1985 to 2026. Be fast: do not explain your thinking.
+          """
+
+              fun ask(
+                  apiKey: String,
+                  model: String,
+                  useSearch: Boolean,
+                  jpeg: ByteArray?,
+                  question: String?
+              ): Result {
+                  val start = System.currentTimeMillis()
+                  try {
+                      val parts = JSONArray()
+                      if (jpeg != null) {
+                          parts.put(
+                              JSONObject().put(
+                                  "inlineData",
+                                  JSONObject()
+                                      .put("mimeType", "image/jpeg")
+                                      .put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP))
+                              )
+                          )
+                          parts.put(JSONObject().put("text", "Answer the newest quiz question in this screenshot."))
+                      } else {
+                          parts.put(JSONObject().put("text", question ?: ""))
+                      }
+
+                      val body = JSONObject()
+                          .put(
+                              "systemInstruction",
+                              JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM.trim())))
+                          )
+                          .put(
+                              "contents",
+                              JSONArray().put(JSONObject().put("role", "user").put("parts", parts))
+                          )
+                          .put("generationConfig", JSONObject().put("maxOutputTokens", 512))
+                      if (useSearch) {
+                          body.put("tools", JSONArray().put(JSONObject().put("google_search", JSONObject())))
+                      }
+
+                      val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                      val c = url.openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.connectTimeout = 6000
+                      c.readTimeout = 20000
+                      c.doOutput = true
+                      c.setRequestProperty("Content-Type", "application/json")
+                      c.setRequestProperty("x-goog-api-key", apiKey)
+                      c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+                      val code = c.responseCode
+                      val stream = if (code in 200..299) c.inputStream else c.errorStream
+                      val resp = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                      c.disconnect()
+
+                      if (code !in 200..299) {
+                          return Result(null, friendly(code, apiMessage(resp)), System.currentTimeMillis() - start)
+                      }
+
+                      val root = JSONObject(resp)
+                      val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
+                      val ps = candidate?.optJSONObject("content")?.optJSONArray("parts")
+                      val sb = StringBuilder()
+                      if (ps != null) {
+                          for (i in 0 until ps.length()) {
+                              val p = ps.getJSONObject(i)
+                              if (!p.optBoolean("thought", false)) sb.append(p.optString("text", ""))
+                          }
+                      }
+                      val text = sb.toString().trim()
+                      val ms = System.currentTimeMillis() - start
+                      if (text.isEmpty()) {
+                          val why = candidate?.optString("finishReason", "") ?: ""
+                          val block = root.optJSONObject("promptFeedback")?.optString("blockReason", "") ?: ""
+                          return Result(null, "Empty answer from AI (finish: $why $block). Tap again.", ms)
+                      }
+                      return Result(text, null, ms)
+                  } catch (e: UnknownHostException) {
+                      return Result(null, "No internet connection.", System.currentTimeMillis() - start)
+                  } catch (e: SocketTimeoutException) {
+                      return Result(null, "Timeout: the AI took too long. Tap again.", System.currentTimeMillis() - start)
+                  } catch (e: Exception) {
+                      return Result(
+                          null,
+                          "${e.javaClass.simpleName}: ${e.message ?: ""}".take(160),
+                          System.currentTimeMillis() - start
+                      )
+                  }
+              }
+
+              private fun apiMessage(body: String): String {
+                  return try {
+                      JSONObject(body).optJSONObject("error")?.optString("message") ?: body
+                  } catch (e: Exception) {
+                      body
+                  }
+              }
+
+              private fun friendly(code: Int, msg: String): String {
+                  val short = msg.replace("\n", " ").take(140)
+                  return when {
+                      code == 400 && msg.contains("API key", ignoreCase = true) ->
+                          "API key not valid. Paste it again in the app."
+                      code == 401 || code == 403 -> "API key rejected (HTTP $code). $short"
+                      code == 404 -> "Model not found. Check the model name in the app. $short"
+                      code == 429 -> "Quota or rate limit hit (HTTP 429). Wait a little and tap again."
+                      code >= 500 -> "Google server problem (HTTP $code). Tap again."
+                      else -> "HTTP $code: $short"
+                  }
+              }
+          }
+          WWEFILEEOF
+          mkdir -p "app/src/main/java/com/nayan/wweanswer"
+          cat > 'app/src/main/java/com/nayan/wweanswer/MainActivity.kt' <<'WWEFILEEOF'
+          package com.nayan.wweanswer
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.PackageManager
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              companion object {
+                  const val PREFS = "wwe_prefs"
+                  const val KEY_API = "api_key"
+                  const val KEY_MODEL = "model"
+                  const val KEY_SEARCH = "search"
+                  const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+                  private const val REQ_CAPTURE = 1001
+                  private const val REQ_NOTIF = 1002
+              }
+
+              private lateinit var keyField: EditText
+              private lateinit var modelField: EditText
+              private lateinit var searchSwitch: Switch
+              private lateinit var status: TextView
+
+              private fun prefs(): SharedPreferences = getSharedPreferences(PREFS, MODE_PRIVATE)
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+                  }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(32), dp(20), dp(32))
+                  }
+
+                  fun add(v: View, top: Int = 12) {
+                      root.addView(
+                          v,
+                          LinearLayout.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.WRAP_CONTENT
+                          ).apply { topMargin = dp(top) }
+                      )
+                  }
+
+                  fun button(label: String, onClick: () -> Unit): Button {
+                      return Button(this).apply {
+                          text = label
+                          isAllCaps = false
+                          setOnClickListener { onClick() }
+                      }
+                  }
+
+                  add(TextView(this).apply {
+                      text = "WWE Quick Answer"
+                      textSize = 26f
+                  }, 0)
+
+                  add(TextView(this).apply {
+                      text = "1) Paste your Gemini API key and save.\n" +
+                          "2) Test the connection.\n" +
+                          "3) Allow display over other apps.\n" +
+                          "4) Start, and choose ENTIRE SCREEN in the share box.\n" +
+                          "Then open WhatsApp and tap the red GO button when a question appears."
+                      textSize = 14f
+                  })
+
+                  keyField = EditText(this).apply {
+                      hint = "Gemini API key"
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                      setText(prefs().getString(KEY_API, ""))
+                      setSingleLine(true)
+                  }
+                  add(keyField, 20)
+
+                  modelField = EditText(this).apply {
+                      hint = "Model name"
+                      setText(prefs().getString(KEY_MODEL, DEFAULT_MODEL))
+                      setSingleLine(true)
+                  }
+                  add(modelField)
+
+                  searchSwitch = Switch(this).apply {
+                      text = "Use Google Search (more accurate, a little slower)"
+                      isChecked = prefs().getBoolean(KEY_SEARCH, true)
+                  }
+                  add(searchSwitch)
+
+                  add(button("1. Save settings") {
+                      save()
+                      status.text = "Saved."
+                  }, 20)
+
+                  add(button("2. Test connection (no screen needed)") { testConnection() })
+
+                  add(button("3. Allow display over other apps") {
+                      val i = Intent(
+                          Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:$packageName")
+                      )
+                      startActivity(i)
+                  })
+
+                  add(button("4. Start floating button") { startCapture() })
+
+                  add(button("Stop floating button") {
+                      stopService(Intent(this, OverlayService::class.java))
+                      status.text = "Stopped."
+                  })
+
+                  status = TextView(this).apply {
+                      textSize = 15f
+                      setTextIsSelectable(true)
+                  }
+                  add(status, 20)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun save() {
+                  val key = keyField.text.toString().replace("\\s".toRegex(), "")
+                  val model = modelField.text.toString().trim().ifEmpty { DEFAULT_MODEL }
+                  prefs().edit()
+                      .putString(KEY_API, key)
+                      .putString(KEY_MODEL, model)
+                      .putBoolean(KEY_SEARCH, searchSwitch.isChecked)
+                      .apply()
+              }
+
+              private fun testConnection() {
+                  save()
+                  val p = prefs()
+                  val key = p.getString(KEY_API, "") ?: ""
+                  val model = p.getString(KEY_MODEL, DEFAULT_MODEL) ?: DEFAULT_MODEL
+                  val search = p.getBoolean(KEY_SEARCH, true)
+                  if (key.isEmpty()) {
+                      status.text = "Paste your API key first."
+                      return
+                  }
+                  status.text = "Testing..."
+                  Thread {
+                      val r = GeminiClient.ask(
+                          key, model, search, null,
+                          "Who won the main event of WrestleMania 17?"
+                      )
+                      runOnUiThread {
+                          status.text = if (r.text != null) {
+                              "OK in ${r.ms} ms. Answer: ${r.text}"
+                          } else {
+                              "FAILED: ${r.error}"
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun startCapture() {
+                  save()
+                  if (!Settings.canDrawOverlays(this)) {
+                      status.text = "Do step 3 first: allow display over other apps."
+                      return
+                  }
+                  if ((prefs().getString(KEY_API, "") ?: "").isEmpty()) {
+                      status.text = "Paste your API key and save first."
+                      return
+                  }
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_CAPTURE)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode != REQ_CAPTURE) return
+                  if (resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, OverlayService::class.java)
+                          .putExtra("code", resultCode)
+                          .putExtra("data", data)
+                      startForegroundService(i)
+                      status.text = "Running. Open WhatsApp and tap the red GO button."
+                      moveTaskToBack(true)
+                  } else {
+                      status.text = "Screen sharing was not allowed. Try step 4 again."
+                  }
+              }
+          }
+          WWEFILEEOF
+          mkdir -p "app/src/main/java/com/nayan/wweanswer"
+          cat > 'app/src/main/java/com/nayan/wweanswer/OverlayService.kt' <<'WWEFILEEOF'
+          package com.nayan.wweanswer
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Rect
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.Image
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.DisplayMetrics
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.ByteArrayOutputStream
+          import java.util.concurrent.Executors
+          import kotlin.math.abs
+
+          class OverlayService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.nayan.wweanswer.STOP"
+                  private const val CHANNEL = "wwe_answer"
+                  private const val NOTIF_ID = 7
+                  private const val CAPTURE_WIDTH = 800     // screen is captured at about this width (smaller = faster)
+                  private const val CROP_TOP = 0.16f        // top part of the screen that is cut off before sending
+                  private const val CARD_SECONDS = 20L      // answer card hides itself after this many seconds
+                  private const val JPEG_QUALITY = 65
+              }
+
+              private val main = Handler(Looper.getMainLooper())
+              private val io = Executors.newSingleThreadExecutor()
+              private val lock = Any()
+
+              private lateinit var wm: WindowManager
+              private var imgThread: HandlerThread? = null
+              private var projection: MediaProjection? = null
+              private var virtualDisplay: VirtualDisplay? = null
+              private var imageReader: ImageReader? = null
+              private var latest: Image? = null
+
+              private var bubble: TextView? = null
+              private var card: LinearLayout? = null
+              private var answerView: TextView? = null
+              private var infoView: TextView? = null
+              private var lastAnswer: String = ""
+
+              @Volatile
+              private var busy = false
+
+              private val hideCard = Runnable { card?.visibility = View.GONE }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startAsForeground()
+                  if (projection != null) return START_NOT_STICKY
+
+                  val code = intent?.getIntExtra("code", 0) ?: 0
+                  val data = readData(intent)
+                  if (data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  try {
+                      setupCapture(code, data)
+                      setupViews()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, "Could not start: ${e.javaClass.simpleName} ${e.message ?: ""}", Toast.LENGTH_LONG).show()
+                      stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun readData(i: Intent?): Intent? {
+                  if (i == null) return null
+                  return if (Build.VERSION.SDK_INT >= 33) {
+                      i.getParcelableExtra("data", Intent::class.java)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      i.getParcelableExtra<Intent>("data")
+                  }
+              }
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL, "WWE Answer", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopIntent = Intent(this, OverlayService::class.java).setAction(ACTION_STOP)
+                  val pi = PendingIntent.getService(
+                      this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val action = Notification.Action.Builder(
+                      Icon.createWithResource(this, android.R.drawable.ic_delete), "Stop", pi
+                  ).build()
+                  val notif = Notification.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_camera)
+                      .setContentTitle("WWE Answer is running")
+                      .setContentText("Tap GO over WhatsApp to answer")
+                      .addAction(action)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(NOTIF_ID, notif)
+                  }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun screenBounds(): Rect {
+                  return if (Build.VERSION.SDK_INT >= 30) {
+                      wm.maximumWindowMetrics.bounds
+                  } else {
+                      val m = DisplayMetrics()
+                      wm.defaultDisplay.getRealMetrics(m)
+                      Rect(0, 0, m.widthPixels, m.heightPixels)
+                  }
+              }
+
+              private fun setupCapture(code: Int, data: Intent) {
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val proj = mpm.getMediaProjection(code, data)
+                  projection = proj
+                  proj.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          main.post { stopSelf() }
+                      }
+                  }, main)
+
+                  val b = screenBounds()
+                  val scale = minOf(1f, CAPTURE_WIDTH.toFloat() / b.width())
+                  val w = (b.width() * scale).toInt()
+                  val h = (b.height() * scale).toInt()
+                  val dpi = resources.displayMetrics.densityDpi
+
+                  val thread = HandlerThread("wwe-img")
+                  thread.start()
+                  imgThread = thread
+
+                  val reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+                  reader.setOnImageAvailableListener({ r ->
+                      val img = try {
+                          r.acquireLatestImage()
+                      } catch (e: Exception) {
+                          null
+                      }
+                      if (img != null) {
+                          synchronized(lock) {
+                              latest?.close()
+                              latest = img
+                          }
+                      }
+                  }, Handler(thread.looper))
+                  imageReader = reader
+
+                  virtualDisplay = proj.createVirtualDisplay(
+                      "wwe-capture", w, h, dpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader.surface, null, null
+                  )
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun chip(label: String, color: Int, click: () -> Unit): TextView {
+                  return TextView(this).apply {
+                      text = label
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                      setPadding(dp(16), dp(10), dp(16), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(color)
+                          cornerRadius = dp(10).toFloat()
+                      }
+                      setOnClickListener { click() }
+                  }
+              }
+
+              private fun setupViews() {
+                  val b = screenBounds()
+                  val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+
+                  // ---- answer card (top of the screen) ----
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      background = GradientDrawable().apply {
+                          setColor(0xF2161616.toInt())
+                          cornerRadius = dp(14).toFloat()
+                      }
+                      visibility = View.GONE
+                  }
+                  val answer = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 26f
+                      typeface = Typeface.DEFAULT_BOLD
+                      maxLines = 4
+                  }
+                  val info = TextView(this).apply {
+                      setTextColor(0xFFAAAAAA.toInt())
+                      textSize = 12f
+                  }
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  row.addView(chip("COPY", 0xFF2E7D32.toInt()) {
+                      if (lastAnswer.isNotEmpty()) {
+                          copy(lastAnswer)
+                          info.text = "Copied"
+                      }
+                  })
+                  val closeLp = LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                  ).apply { leftMargin = dp(8) }
+                  row.addView(chip("X", 0xFF555555.toInt()) { box.visibility = View.GONE }, closeLp)
+                  box.addView(answer)
+                  box.addView(
+                      row,
+                      LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                      ).apply { topMargin = dp(6) }
+                  )
+
+                  val cardLp = WindowManager.LayoutParams(
+                      b.width() - dp(16), WindowManager.LayoutParams.WRAP_CONTENT, type, flags, PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                      y = dp(4)
+                  }
+                  wm.addView(box, cardLp)
+                  card = box
+                  answerView = answer
+                  infoView = info
+
+                  // ---- floating GO button (draggable) ----
+                  val size = dp(60)
+                  val go = TextView(this).apply {
+                      text = "GO"
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      typeface = Typeface.DEFAULT_BOLD
+                      gravity = Gravity.CENTER
+                      alpha = 0.92f
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0xFFD32F2F.toInt())
+                      }
+                  }
+                  val lp = WindowManager.LayoutParams(size, size, type, flags, PixelFormat.TRANSLUCENT).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = b.width() - size - dp(6)
+                      y = (b.height() * 0.55f).toInt()
+                  }
+                  go.setOnTouchListener(object : View.OnTouchListener {
+                      var startX = 0
+                      var startY = 0
+                      var touchX = 0f
+                      var touchY = 0f
+                      var moved = false
+
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  startX = lp.x
+                                  startY = lp.y
+                                  touchX = e.rawX
+                                  touchY = e.rawY
+                                  moved = false
+                                  return true
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dx = (e.rawX - touchX).toInt()
+                                  val dy = (e.rawY - touchY).toInt()
+                                  if (abs(dx) > 12 || abs(dy) > 12) moved = true
+                                  if (moved) {
+                                      lp.x = startX + dx
+                                      lp.y = startY + dy
+                                      wm.updateViewLayout(v, lp)
+                                  }
+                                  return true
+                              }
+                              MotionEvent.ACTION_UP -> {
+                                  if (!moved) onTap()
+                                  return true
+                              }
+                          }
+                          return false
+                      }
+                  })
+                  wm.addView(go, lp)
+                  bubble = go
+              }
+
+              private fun onTap() {
+                  if (busy) return
+                  val p = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+                  val key = p.getString(MainActivity.KEY_API, "") ?: ""
+                  val model = p.getString(MainActivity.KEY_MODEL, MainActivity.DEFAULT_MODEL) ?: MainActivity.DEFAULT_MODEL
+                  val search = p.getBoolean(MainActivity.KEY_SEARCH, true)
+                  if (key.isBlank()) {
+                      show("No API key", "Open the app and save your key", false)
+                      return
+                  }
+                  busy = true
+                  val t0 = SystemClock.elapsedRealtime()
+                  show("...", "reading screen", false)
+                  io.execute {
+                      try {
+                          val jpeg = grabJpeg()
+                          if (jpeg == null) {
+                              main.post { show("No screen image yet", "Wait a second and tap again", false) }
+                          } else {
+                              val r = GeminiClient.ask(key, model, search, jpeg, null)
+                              val total = SystemClock.elapsedRealtime() - t0
+                              main.post {
+                                  val text = r.text
+                                  if (text != null) {
+                                      if (text != "UNSURE") copy(text)
+                                      val secs = "%.1f".format(total / 1000.0)
+                                      show(text, "${secs}s  " + (if (search) "search on" else "search off") + "  " + model, true)
+                                  } else {
+                                      show("ERROR", r.error ?: "Unknown error", false)
+                                  }
+                              }
+                          }
+                      } catch (e: Exception) {
+                          main.post { show("ERROR", "${e.javaClass.simpleName}: ${e.message ?: ""}", false) }
+                      } finally {
+                          busy = false
+                      }
+                  }
+              }
+
+              private fun grabJpeg(): ByteArray? {
+                  val bmp: Bitmap = synchronized(lock) {
+                      val img = latest ?: return null
+                      toBitmap(img)
+                  }
+                  val top = (bmp.height * CROP_TOP).toInt()
+                  val cropped = Bitmap.createBitmap(bmp, 0, top, bmp.width, bmp.height - top)
+                  val out = ByteArrayOutputStream()
+                  cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
+                  return out.toByteArray()
+              }
+
+              private fun toBitmap(img: Image): Bitmap {
+                  val plane = img.planes[0]
+                  val buf = plane.buffer
+                  buf.rewind()
+                  val pixelStride = plane.pixelStride
+                  val rowPadding = plane.rowStride - pixelStride * img.width
+                  val wide = Bitmap.createBitmap(
+                      img.width + rowPadding / pixelStride, img.height, Bitmap.Config.ARGB_8888
+                  )
+                  wide.copyPixelsFromBuffer(buf)
+                  return if (rowPadding == 0) wide else Bitmap.createBitmap(wide, 0, 0, img.width, img.height)
+              }
+
+              private fun copy(text: String) {
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("answer", text))
+              }
+
+              private fun show(answer: String, info: String, ok: Boolean) {
+                  lastAnswer = if (ok && answer != "UNSURE") answer else ""
+                  answerView?.apply {
+                      text = answer
+                      textSize = if (ok) 26f else 15f
+                      setTextColor(if (ok) Color.WHITE else 0xFFFFB74D.toInt())
+                  }
+                  infoView?.text = if (ok && answer != "UNSURE") "$info  (copied)" else info
+                  card?.visibility = View.VISIBLE
+                  main.removeCallbacks(hideCard)
+                  main.postDelayed(hideCard, CARD_SECONDS * 1000)
+              }
+
+              override fun onDestroy() {
+                  main.removeCallbacksAndMessages(null)
+                  try { bubble?.let { wm.removeView(it) } } catch (e: Exception) { }
+                  try { card?.let { wm.removeView(it) } } catch (e: Exception) { }
+                  try { virtualDisplay?.release() } catch (e: Exception) { }
+                  try { imageReader?.close() } catch (e: Exception) { }
+                  synchronized(lock) {
+                      try { latest?.close() } catch (e: Exception) { }
+                      latest = null
+                  }
+                  try { projection?.stop() } catch (e: Exception) { }
+                imgThread?.quitSafely()
+io.shutdownNow()
+                  super.onDestroy()
+              }
+          }
+          WWEFILEEOF
+          true
+          cat > 'build.gradle.kts' <<'WWEFILEEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          WWEFILEEOF
+          true
+          cat > 'gradle.properties' <<'WWEFILEEOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          WWEFILEEOF
+          true
+          cat > 'settings.gradle.kts' <<'WWEFILEEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
+          rootProject.name = "WweAnswer"
+          include(":app")
+          WWEFILEEOF
+          gradle assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk ../WWE-Answer.apk
+
+      - name: Publish APK as a release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: WWE Answer build ${{ github.run_number }}
+          files: WWE-Answer.apk
